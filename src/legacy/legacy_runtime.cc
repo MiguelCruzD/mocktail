@@ -1,4 +1,6 @@
 #include <sys/ucontext.h>
+#include <cstdint>
+#include <cstddef>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -97,53 +99,249 @@ std::atomic<bool> g_allow_host_constructor_replay{false};
 std::atomic<const mocktail::compat::HostAbiProfile*>
     g_active_host_abi_profile{nullptr};
 
-#if defined(__x86_64__)  // <--- FALTA ESTA LÍNEA
+#if defined(__x86_64__)
 
-void my_sigill_handler(int sig, siginfo_t *info, void *ucontext) {
-    ucontext_t *ctx = (ucontext_t *)ucontext;
-    // En Linux x86_64, el puntero de instrucción es REG_RIP
-    uint8_t *rip = (uint8_t *)ctx->uc_mcontext.gregs[REG_RIP];
+namespace {
 
-    // Buscamos la instrucción pcmpgtq (Bytes: 66 0F 38 37)
-    if (rip[0] == 0x66 && rip[1] == 0x0F && rip[2] == 0x38 && rip[3] == 0x37) {
-        printf("\n[HACK] ¡Atrapado pcmpgtq! Emulando...\n");
-        
-        // Asumiendo que la instrucción es pcmpgtq xmm1, xmm0 (como en tus logs)
-        uint64_t xmm0_low = ctx->uc_mcontext.fpregs->_xmm[0].element[0];
-        uint64_t xmm0_high = ctx->uc_mcontext.fpregs->_xmm[0].element[1];
-        uint64_t xmm1_low = ctx->uc_mcontext.fpregs->_xmm[1].element[0];
-        uint64_t xmm1_high = ctx->uc_mcontext.fpregs->_xmm[1].element[1];
+static uint64_t* SigillGpr(ucontext_t* ctx, unsigned index) noexcept {
+    static const int greg_indices[16] = {
+        REG_RAX, REG_RCX, REG_RDX, REG_RBX,
+        REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+        REG_R8, REG_R9, REG_R10, REG_R11,
+        REG_R12, REG_R13, REG_R14, REG_R15
+    };
+    if (ctx == nullptr || index >= 16) return nullptr;
+    return reinterpret_cast<uint64_t*>(
+        &ctx->uc_mcontext.gregs[greg_indices[index]]);
+}
 
-        // Hacemos la comparación con signo de 64 bits (int64_t)
-        int64_t x0_l = (int64_t)xmm0_low;
-        int64_t x0_h = (int64_t)xmm0_high;
-        int64_t x1_l = (int64_t)xmm1_low;
-        int64_t x1_h = (int64_t)xmm1_high;
+struct SigillRmOperand {
+    unsigned reg = 0;
+    unsigned rm = 0;
+    bool is_register = false;
+    bool has_sib = false;
+    bool has_base = true;
+    bool has_index = false;
+    bool rip_relative = false;
+    unsigned base_reg = 0;
+    unsigned index_reg = 0;
+    unsigned scale = 0;
+    int64_t displacement = 0;
+    size_t length = 0;
+};
 
-        // Si el registro 1 es mayor que el 0, ponemos todos los bits a 1 (0xFFFF...)
-        ctx->uc_mcontext.fpregs->_xmm[1].element[0] = (x1_l > x0_l) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
-        ctx->uc_mcontext.fpregs->_xmm[1].element[1] = (x1_h > x0_h) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+static bool DecodeSigillRmOperand(const uint8_t* code, size_t offset,
+                                  uint8_t rex,
+                                  SigillRmOperand* out) noexcept {
+    if (!code || !out) return false;
+    const uint8_t modrm = code[offset];
+    const unsigned mod = modrm >> 6;
+    const unsigned reg_low = (modrm >> 3) & 7;
+    const unsigned rm_low = modrm & 7;
 
-        // Avanzamos el puntero de instrucción 5 bytes para no volver a ejecutarla
-        ctx->uc_mcontext.gregs[REG_RIP] += 5; 
-        return; 
+    out->reg = reg_low | ((rex & 0x04) ? 8u : 0u);
+    out->rm = rm_low | ((rex & 0x01) ? 8u : 0u);
+    out->is_register = (mod == 3);
+    out->length = 1;
+    if (out->is_register) return true;
+
+    size_t cursor = offset + 1;
+    if (rm_low == 4) {
+        const uint8_t sib = code[cursor++];
+        out->has_sib = true;
+        out->scale = sib >> 6;
+        const unsigned index_low = (sib >> 3) & 7;
+        const unsigned base_low = sib & 7;
+        out->has_index = (index_low != 4) || ((rex & 0x02) != 0);
+        out->index_reg = index_low | ((rex & 0x02) ? 8u : 0u);
+        if (mod == 0 && base_low == 5) {
+            out->has_base = false;
+        } else {
+            out->base_reg = base_low | ((rex & 0x01) ? 8u : 0u);
+        }
+    } else if (mod == 0 && rm_low == 5) {
+        out->has_base = false;
+        out->rip_relative = true;
+    } else {
+        out->base_reg = out->rm;
     }
 
-    // Si es otra instrucción (como crc32 o pcmpistri), dejamos que el programa muera
-    printf("\n[FATAL] Instrucción desconocida en RIP: %p\n", rip);
+    if (mod == 1) {
+        out->displacement = static_cast<int8_t>(code[cursor]);
+        ++cursor;
+    } else if (mod == 2 || (mod == 0 && !out->has_base)) {
+        int32_t disp32 = 0;
+        __builtin_memcpy(&disp32, code + cursor, sizeof(disp32));
+        out->displacement = disp32;
+        cursor += sizeof(disp32);
+    }
+    out->length = cursor - offset;
+    return true;
+}
+
+static bool ResolveSigillRmAddress(const SigillRmOperand& op,
+                                   ucontext_t* ctx, uintptr_t next_rip,
+                                   uintptr_t* result) noexcept {
+    if (!ctx || !result || op.is_register) return false;
+    uintptr_t address = 0;
+    if (op.rip_relative) {
+        address = next_rip;
+    } else if (op.has_base) {
+        uint64_t* base = SigillGpr(ctx, op.base_reg);
+        if (!base) return false;
+        address += *base;
+    }
+    if (op.has_index) {
+        uint64_t* index = SigillGpr(ctx, op.index_reg);
+        if (!index) return false;
+        address += (*index << op.scale);
+    }
+    address += op.displacement;
+    *result = address;
+    return true;
+}
+
+}  // namespace
+
+void my_sigill_handler(int sig, siginfo_t* info, void* ucontext) {
+    (void)sig;
+    (void)info;
+    auto* ctx = static_cast<ucontext_t*>(ucontext);
+    if (!ctx || !ctx->uc_mcontext.fpregs) {
+        signal(SIGILL, SIG_DFL);
+        return;
+    }
+
+    const auto* rip = reinterpret_cast<const uint8_t*>(
+        ctx->uc_mcontext.gregs[REG_RIP]);
+    const uintptr_t instruction_address =
+        static_cast<uintptr_t>(ctx->uc_mcontext.gregs[REG_RIP]);
+
+    // POPCNT: F3 [REX] 0F B8 /r
+    if (rip[0] == 0xF3) {
+        size_t opcode = 1;
+        uint8_t rex = 0;
+        if ((rip[opcode] & 0xF0) == 0x40) rex = rip[opcode++];
+        if (rip[opcode] == 0x0F && rip[opcode + 1] == 0xB8) {
+            const size_t modrm_offset = opcode + 2;
+            SigillRmOperand op{};
+            if (DecodeSigillRmOperand(rip, modrm_offset, rex, &op)) {
+                const unsigned width = (rex & 0x08) ? 64u : 32u;
+                uint64_t source = 0;
+                if (op.is_register) {
+                    uint64_t* src = SigillGpr(ctx, op.rm);
+                    if (!src) { signal(SIGILL, SIG_DFL); return; }
+                    source = *src;
+                } else {
+                    uintptr_t address = 0;
+                    const size_t instruction_length = modrm_offset + op.length;
+                    if (!ResolveSigillRmAddress(
+                            op, ctx, instruction_address + instruction_length,
+                            &address)) {
+                        signal(SIGILL, SIG_DFL); return;
+                    }
+                    if (width == 64) {
+                        __builtin_memcpy(&source,
+                            reinterpret_cast<const void*>(address), 8);
+                    } else {
+                        uint32_t value32 = 0;
+                        __builtin_memcpy(&value32,
+                            reinterpret_cast<const void*>(address), 4);
+                        source = value32;
+                    }
+                }
+
+                uint64_t* dst = SigillGpr(ctx, op.reg);
+                if (!dst) { signal(SIGILL, SIG_DFL); return; }
+                const uint64_t count = width == 64
+                    ? static_cast<uint64_t>(__builtin_popcountll(source))
+                    : static_cast<uint64_t>(
+                          __builtin_popcount(static_cast<uint32_t>(source)));
+                *dst = width == 64 ? count : static_cast<uint32_t>(count);
+
+                // POPCNT: CF, OF, SF, AF and PF are cleared; ZF = (source == 0).
+                constexpr greg_t kFlags =
+                    (1u << 0) | (1u << 2) | (1u << 4) |
+                    (1u << 6) | (1u << 7) | (1u << 11);
+                greg_t& eflags = ctx->uc_mcontext.gregs[REG_EFL];
+                eflags &= ~kFlags;
+                if (source == 0) eflags |= (1u << 6);
+
+                ctx->uc_mcontext.gregs[REG_RIP] +=
+                    static_cast<greg_t>(modrm_offset + op.length);
+                return;
+            }
+        }
+    }
+
+    // PCMPGTQ: 66 [REX] 0F 38 37 /r
+    if (rip[0] == 0x66) {
+        size_t opcode = 1;
+        uint8_t rex = 0;
+        if ((rip[opcode] & 0xF0) == 0x40) rex = rip[opcode++];
+        if (rip[opcode] == 0x0F && rip[opcode + 1] == 0x38 &&
+            rip[opcode + 2] == 0x37) {
+            const size_t modrm_offset = opcode + 3;
+            SigillRmOperand op{};
+            if (DecodeSigillRmOperand(rip, modrm_offset, rex, &op) &&
+                op.reg < 16) {
+                uint64_t source[2]{};
+                if (op.is_register) {
+                    if (op.rm >= 16) { signal(SIGILL, SIG_DFL); return; }
+                    const auto& xmm = ctx->uc_mcontext.fpregs->_xmm[op.rm];
+                    source[0] = (static_cast<uint64_t>(xmm.element[1]) << 32) |
+                                xmm.element[0];
+                    source[1] = (static_cast<uint64_t>(xmm.element[3]) << 32) |
+                                xmm.element[2];
+                } else {
+                    uintptr_t address = 0;
+                    const size_t instruction_length = modrm_offset + op.length;
+                    if (!ResolveSigillRmAddress(
+                            op, ctx, instruction_address + instruction_length,
+                            &address)) {
+                        signal(SIGILL, SIG_DFL); return;
+                    }
+                    __builtin_memcpy(source,
+                        reinterpret_cast<const void*>(address), sizeof(source));
+                }
+
+                auto& dst = ctx->uc_mcontext.fpregs->_xmm[op.reg];
+                const uint64_t dest[2] = {
+                    (static_cast<uint64_t>(dst.element[1]) << 32) | dst.element[0],
+                    (static_cast<uint64_t>(dst.element[3]) << 32) | dst.element[2]
+                };
+                const uint64_t result[2] = {
+                    static_cast<int64_t>(dest[0]) > static_cast<int64_t>(source[0])
+                        ? UINT64_MAX : 0,
+                    static_cast<int64_t>(dest[1]) > static_cast<int64_t>(source[1])
+                        ? UINT64_MAX : 0
+                };
+                dst.element[0] = static_cast<uint32_t>(result[0]);
+                dst.element[1] = static_cast<uint32_t>(result[0] >> 32);
+                dst.element[2] = static_cast<uint32_t>(result[1]);
+                dst.element[3] = static_cast<uint32_t>(result[1] >> 32);
+
+                ctx->uc_mcontext.gregs[REG_RIP] +=
+                    static_cast<greg_t>(modrm_offset + op.length);
+                return;
+            }
+        }
+    }
+
+    // Unknown SIGILL: do not guess an instruction length or skip it.
     signal(SIGILL, SIG_DFL);
 }
 
 void setup_sse42_emulation() {
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
+    struct sigaction sa{};
+    sigemptyset(&sa.sa_mask);
     sa.sa_sigaction = my_sigill_handler;
     sa.sa_flags = SA_SIGINFO;
-    sigaction(SIGILL, &sa, NULL);
-    printf("  [compat] Manejador SIGILL para emular SSE4.2 instalado.\n");
+    sigaction(SIGILL, &sa, nullptr);
+    printf("  [compat] Manejador SIGILL para PCMPGTQ/POPCNT instalado.\n");
 }
 
-#endif // <--- ESTE CIERRA EL #if DE ARRIBA
+#endif  // defined(__x86_64__)
 
 namespace {
 
