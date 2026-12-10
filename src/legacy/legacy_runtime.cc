@@ -1913,7 +1913,7 @@ extern "C" void mocktail_before_soinfo_constructors(const char* realpath,
       base == 0) {
     return;
   }
-
+	setup_sse42_emulation();
   g_libroblox_base = base;
   g_mocktail_abort_libroblox_base = base;
   g_libroblox_base_static = base;
