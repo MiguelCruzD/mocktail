@@ -1,4 +1,10 @@
 # Mocktail
+# Mocktail (fork personal)
+
+> **Nota**: Este es un fork personal de [Mocktail](https://github.com/komaruworld/mocktail) con fines experimentales. No está afiliado al proyecto original ni a Roblox Corporation. Los cambios principales se documentan en `FORK_CHANGES.md`.
+
+[El README original de Mocktail sigue abajo, sin cambios]
+
 
 [![CI](https://github.com/komaruworld/mocktail/actions/workflows/ci.yml/badge.svg)](https://github.com/komaruworld/mocktail/actions/workflows/ci.yml)
 [![Stars](https://img.shields.io/github/stars/komaruworld/mocktail?style=flat&logo=github)](https://github.com/komaruworld/mocktail/stargazers)
